@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Ma Citroën ë-C4</title>
+  <style>
+    :root { --accent: #00d2ff; --bg: #0f1115; --card: #181c24; --text: #ffffff; --muted: #8b949e; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); margin: 0; padding: 20px; text-align: center; }
+    h2 { margin: 5px 0 20px; font-weight: 600; letter-spacing: 0.5px; }
+    
+    /* Jauge circulaire */
+    .gauge-container { position: relative; width: 210px; height: 210px; margin: 0 auto 20px; }
+    svg { width: 210px; height: 210px; transform: rotate(-90deg); }
+    circle { fill: none; stroke-width: 14; stroke-linecap: round; }
+    .bg-ring { stroke: #252b36; }
+    .progress-ring { stroke: var(--accent); stroke-dasharray: 565; stroke-dashoffset: 565; transition: stroke-dashoffset 0.6s ease; }
+    .gauge-text { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+    .soc-val { font-size: 3.1rem; font-weight: 700; color: var(--accent); line-height: 1; }
+    .autonomy-val { font-size: 0.95rem; color: var(--muted); margin-top: 6px; }
+
+    /* Grille de données */
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-width: 420px; margin: 0 auto 20px; }
+    .card { background: var(--card); border-radius: 14px; padding: 15px; text-align: left; border: 1px solid #252b36; }
+    .card-label { font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
+    .card-val { font-size: 1.35rem; font-weight: 600; }
+
+    /* Boutons */
+    .btn-group { max-width: 420px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+    button { border: none; padding: 15px; font-size: 1rem; border-radius: 12px; font-weight: 600; cursor: pointer; transition: opacity 0.2s; }
+    button:active { opacity: 0.8; }
+    .btn-primary { background: var(--accent); color: #000; }
+    .btn-secondary { background: #252b36; color: var(--text); font-size: 0.9rem; padding: 12px; }
+    #log { font-size: 0.8rem; color: var(--muted); margin-top: 15px; min-height: 20px; }
+  </style>
+</head>
+<body>
+  <h2>Citroën ë-C4 • 2021</h2>
+
+  <div class="gauge-container">
+    <svg>
+      <circle class="bg-ring" cx="105" cy="105" r="90"></circle>
+      <circle class="progress-ring" id="ring" cx="105" cy="105" r="90"></circle>
+    </svg>
+    <div class="gauge-text">
+      <div class="soc-val"><span id="soc">--</span>%</div>
+      <div class="autonomy-val"><span id="km">--</span> km</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="card-label">Puissance</div>
+      <div class="card-val" id="power">-- kW</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Temp. Batterie</div>
+      <div class="card-val" id="temp">-- °C</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Santé (SoH)</div>
+      <div class="card-val" id="soh">-- %</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Statut</div>
+      <div class="card-val" id="status">En attente</div>
+    </div>
+  </div>
+
+  <div class="btn-group">
+    <button class="btn-primary" onclick="connecterOBD2()">🔌 Connecter OBD2 (Bluetooth BLE)</button>
+    <button class="btn-secondary" onclick="lancerSimulation()">▶️ Mode Démo (Simuler la route)</button>
+  </div>
+  <div id="log">Prêt. Activez le Bluetooth et le contact (READY).</div>
+
+  <script>
+    let bleDeviceId = null;
+    let serviceUUID = "0000fff0-0000-1000-8000-00805f9b34fb"; // Standard ELM327 BLE (Vgate / Viecar)
+    let charWriteUUID = "0000fff2-0000-1000-8000-00805f9b34fb";
+    let charNotifyUUID = "0000fff1-0000-1000-8000-00805f9b34fb";
+    let simTimer = null;
+
+    function log(msg) { document.getElementById('log').textContent = msg; }
+
+    function mettreAJourUI(soc, power, temp, soh, status) {
+      document.getElementById('soc').textContent = soc.toFixed(1);
+      document.getElementById('km').textContent = Math.round(soc * 3.4);
+      document.getElementById('power').textContent = (power > 0 ? "+" : "") + power.toFixed(1) + " kW";
+      document.getElementById('temp').textContent = temp + " °C";
+      document.getElementById('soh').textContent = soh + " %";
+      document.getElementById('status').textContent = status;
+
+      // Mise à jour du cercle (périmètre = 565)
+      const offset = 565 - (565 * Math.min(Math.max(soc, 0), 100)) / 100;
+      document.getElementById('ring').style.strokeDashoffset = offset;
+    }
+
+    // Conversion texte <-> octets pour Bluetooth BLE
+    function strToDataView(str) {
+      const buf = new ArrayBuffer(str.length);
+      const view = new Uint8Array(buf);
+      for (let i = 0; i < str.length; i++) view[i] = str.charCodeAt(i);
+      return new DataView(buf);
+    }
+    function dataViewToStr(dv) {
+      let str = "";
+      for (let i = 0; i < dv.byteLength; i++) str += String.fromCharCode(dv.getUint8(i));
+      return str;
+    }
+
+    async function envoyerCmd(BleClient, cmd) {
+      await BleClient.write({
+        deviceId: bleDeviceId,
+        service: serviceUUID,
+        characteristic: charWriteUUID,
+        value: strToDataView(cmd + "\r")
+      });
+      await new Promise(r => setTimeout(r, 350));
+    }
+
+    async function connecterOBD2() {
+      clearInterval(simTimer);
+      try {
+        const BleClient = window.Capacitor?.Plugins?.BluetoothLe;
+        if (!BleClient) {
+          log("⚠️ Plugin Bluetooth non détecté (utilisez le mode Démo sur navigateur).");
+          return;
+        }
+        log("Initialisation Bluetooth...");
+        await BleClient.initialize();
+        
+        log("Recherche d'un boîtier OBD2 BLE...");
+        const device = await BleClient.requestDevice({ optionalServices: [serviceUUID] });
+        bleDeviceId = device.deviceId;
+
+        log("Connexion à " + (device.name || "OBD2") + "...");
+        await BleClient.connect({ deviceId: bleDeviceId });
+
+        // Écoute des réponses de la voiture
+        await BleClient.startNotifications({
+          deviceId: bleDeviceId,
+          service: serviceUUID,
+          characteristic: charNotifyUUID
+        }, (res) => {
+          const brute = dataViewToStr(res.value).replace(/[\r\n>]/g, " ").trim();
+          const octets = brute.split(/\s+/);
+          // Décodage du SoC ë-C4 (Réponse 62 D8 10 XX YY)
+          if (octets.includes("62") && octets.includes("D8") && octets.includes("10")) {
+            const idx = octets.indexOf("62");
+            if (octets.length >= idx + 5) {
+              const soc = parseInt(octets[idx + 3] + octets[idx + 4], 16) / 100.0;
+              mettreAJourUI(soc, 0.0, 21, 95, "Connecté");
+              log("✅ Données ë-C4 reçues en direct !");
+            }
+          }
+        });
+
+        // Initialisation protocole CAN 500kbps + Calculateur Batterie ë-C4 (6B4)
+        log("Configuration calculateur batterie ë-C4...");
+        await envoyerCmd(BleClient, "ATZ");
+        await envoyerCmd(BleClient, "ATE0");
+        await envoyerCmd(BleClient, "ATSP6");
+        await envoyerCmd(BleClient, "ATSH 6B4");
+        await envoyerCmd(BleClient, "ATCRA 694");
+
+        // Interrogation toutes les 3 secondes
+        setInterval(() => envoyerCmd(BleClient, "22D810"), 3000);
+
+      } catch (err) {
+        log("❌ Erreur Bluetooth : " + (err.message || err));
+      }
+    }
+
+    function lancerSimulation() {
+      clearInterval(simTimer);
+      let soc = 82.4;
+      log("▶️ Simulation active (données fictives)");
+      mettreAJourUI(soc, -14.2, 22, 95.5, "En route");
+      simTimer = setInterval(() => {
+        soc = Math.max(5, soc - 0.1);
+        const pwr = -(10 + Math.random() * 8);
+        mettreAJourUI(soc, pwr, 22, 95.5, "En route");
+      }, 2000);
+    }
+  </script>
+</body>
+</html>
